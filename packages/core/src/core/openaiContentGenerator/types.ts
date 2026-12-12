@@ -49,6 +49,8 @@ export interface RequestContext {
   modalities: InputModalities;
   // Optional `detail` stamped on each image_url part (see ContentGeneratorConfig).
   imageDetail?: 'low' | 'high' | 'auto';
+  // Only on the retry of an unambiguous per-image pixel-limit rejection.
+  rejectedImage?: { url: string; reason: string };
   startTime: number;
   /**
    * Effective output-token ceiling sent on the wire (`max_tokens` or a

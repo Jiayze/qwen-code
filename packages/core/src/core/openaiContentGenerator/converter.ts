@@ -1024,6 +1024,23 @@ function createToolMessage(
   };
 }
 
+function imageContentPart(
+  url: string,
+  displayName: string,
+  { rejectedImage, imageDetail }: RequestContext,
+): OpenAIContentPart {
+  if (rejectedImage?.url === url) {
+    return {
+      type: 'text',
+      text: `[Image "${displayName}" omitted: ${rejectedImage.reason}.]`,
+    };
+  }
+  return {
+    type: 'image_url',
+    image_url: { url, ...(imageDetail ? { detail: imageDetail } : {}) },
+  };
+}
+
 /**
  * Create OpenAI media content part from Gemini part.
  * Checks modality support before building each media type.
@@ -1032,7 +1049,7 @@ function createMediaContentPart(
   part: Part,
   requestContext: RequestContext,
 ): OpenAIContentPart | null {
-  const { modalities, imageDetail } = requestContext;
+  const { modalities } = requestContext;
 
   if (part.inlineData?.mimeType && part.inlineData?.data) {
     const rawMimeType = part.inlineData.mimeType;
@@ -1049,13 +1066,7 @@ function createMediaContentPart(
         );
       }
       const dataUrl = `data:${mimeType};base64,${part.inlineData.data}`;
-      return {
-        type: 'image_url' as const,
-        image_url: {
-          url: dataUrl,
-          ...(imageDetail ? { detail: imageDetail } : {}),
-        },
-      };
+      return imageContentPart(dataUrl, displayName, requestContext);
     }
 
     if (mimeType === 'application/pdf') {
@@ -1144,13 +1155,7 @@ function createMediaContentPart(
           requestContext,
         );
       }
-      return {
-        type: 'image_url' as const,
-        image_url: {
-          url: fileUri,
-          ...(imageDetail ? { detail: imageDetail } : {}),
-        },
-      };
+      return imageContentPart(fileUri, filename, requestContext);
     }
 
     if (mimeType === 'application/pdf') {

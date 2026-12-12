@@ -391,6 +391,7 @@ Things to know when configuring custom OpenAI-compatible endpoints:
 
 - **Model defaults are looked up by normalized model ID.** For an ID such as `vendor/model-name`, Qwen Code strips the slash prefix before looking up the context window, output limit, and input modalities. When the lookup has no match, Qwen Code uses generic defaults.
 - **Match the configuration to your endpoint.** Pin `generationConfig.contextWindowSize` if the endpoint serves a smaller window. For most models, set `generationConfig.modalities` to override the inferred input support. For example, `{ "image": true }` enables image input, while `{}` selects text-only input. Models with enforced input modalities, such as IDs beginning with `MiniMax-M3`, keep their built-in values.
+- **Image size limits on Chat Completions.** If a 400 pixel-limit error identifies one inline image by its dimensions, Qwen Code retries once with a notice in place of that image and keeps the other images. If the endpoint rejects media in general or the image cannot be identified, the retry replaces all media with text placeholders.
 
 ### Oracle Cloud Infrastructure (OCI) Generative AI
 

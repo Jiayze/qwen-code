@@ -17,7 +17,12 @@ import type {
 import { AuthType } from '../../utils/auth-type.js';
 import type { Config } from '../../config/config.js';
 import { getErrorStatus } from '../../utils/errors.js';
-import { collect, userText } from '../../test-utils/model-fixtures.js';
+import {
+  collect,
+  content,
+  fnCall,
+  userText,
+} from '../../test-utils/model-fixtures.js';
 
 /**
  * End-to-end repro for #10693: an OpenAI-compatible route that serves
@@ -45,6 +50,10 @@ const GATEWAY_REJECTION = JSON.stringify({
 // JPEG that image-view.ts puts on the wire in the report.
 const TINY_JPEG_BASE64 =
   '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==';
+
+// A 3×2 GIF over a deliberately tiny gateway limit (#20115).
+const GIF = 'R0lGODlhAwACAIAAAExpcf8AACH5BAUAAAAALAAAAAADAAIAAAICjF8AOw==';
+const PIXEL_ERROR = 'image is 3x2; the limit before resizing is 4 pixels';
 
 const MODEL = 'qwen3.8-max-dogfooding';
 const WIRE_MEDIA_TYPES = ['image_url', 'input_audio', 'video_url', 'file'];
@@ -122,7 +131,18 @@ beforeAll(async () => {
       const hasInlineMedia = requestHasInlineMedia(
         body as Record<string, unknown>,
       );
-      if (hasInlineMedia || serializedBody.includes('REJECT_ALWAYS_MARKER')) {
+      if (serializedBody.includes('PIXEL_LIMIT_MARKER')) {
+        if (serializedBody.includes('data:image/gif;base64,')) {
+          return respond(
+            400,
+            'application/json',
+            JSON.stringify({ error: { message: PIXEL_ERROR } }),
+          );
+        }
+      } else if (
+        hasInlineMedia ||
+        serializedBody.includes('REJECT_ALWAYS_MARKER')
+      ) {
         return respond(400, 'application/json', GATEWAY_REJECTION);
       }
       if (serializedBody.includes('RETRY_429_MARKER')) {
@@ -346,5 +366,64 @@ describe('issue #10693: gateway 400 on media-bearing OpenAI-compatible requests'
     expect(caught).toBeDefined();
     expect(getErrorStatus(caught)).toBe(400);
     expect(receivedBodies).toHaveLength(1);
+  });
+});
+
+describe('issue #20115: gateway rejects one oversized image', () => {
+  const jpeg = {
+    inlineData: { mimeType: 'image/jpeg', data: TINY_JPEG_BASE64 },
+  };
+  const gif = {
+    inlineData: { mimeType: 'image/gif', data: GIF, displayName: 'large.gif' },
+  };
+
+  it.each([false, true])(
+    'keeps both JPEGs and reports the GIF pixel limit (stream: %s)',
+    async (stream) => {
+      const contents = [
+        userText('PIXEL_LIMIT_MARKER'),
+        content('model', fnCall('read_file', {}, 'read')),
+        content('user', {
+          functionResponse: {
+            name: 'read_file',
+            id: 'read',
+            response: { output: 'Images' },
+            parts: [jpeg, gif, jpeg],
+          },
+        }),
+      ];
+      const original = structuredClone(contents);
+      receivedBodies.length = 0;
+      const generator = createGenerator({ image: true });
+      const request = { model: MODEL, contents };
+      const responses = stream
+        ? await collect(
+            await generator.generateContentStream(request, 'stream'),
+          )
+        : [await generator.generateContent(request, 'plain')];
+
+      expect(responses.some(hasOkText)).toBe(true);
+      expect(receivedBodies).toHaveLength(2);
+      expect(JSON.stringify(receivedBodies[0])).toContain(GIF);
+      const retry = JSON.stringify(receivedBodies[1]);
+      expect(retry.split(TINY_JPEG_BASE64)).toHaveLength(3);
+      expect(retry).not.toContain(GIF);
+      expect(retry).toContain('large.gif');
+      expect(retry).toContain(PIXEL_ERROR);
+      expect(retry).not.toContain('Unsupported image');
+      expect(contents).toEqual(original);
+    },
+  );
+
+  it('uses the original fallback when the dimensions are ambiguous', async () => {
+    const response = await generate(
+      { image: true },
+      [content('user', { text: 'PIXEL_LIMIT_MARKER' }, gif, jpeg, gif)],
+      'ambiguous',
+    );
+    expect(hasOkText(response)).toBe(true);
+    expect(receivedBodies).toHaveLength(2);
+    expect(requestHasInlineMedia(receivedBodies[1]!)).toBe(false);
+    expect(bodyHasPlaceholder(receivedBodies[1]!)).toBe(true);
   });
 });

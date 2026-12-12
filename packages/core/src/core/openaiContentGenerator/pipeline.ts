@@ -461,6 +461,45 @@ function wireRequestHasMediaContent(
   });
 }
 
+// Match against the transmitted bytes, not the original file: read_file
+// may have resized it. Never pass arbitrary gateway error text to the model.
+async function findRejectedImage(
+  messages: OpenAI.Chat.ChatCompletionMessageParam[],
+  error: unknown,
+): Promise<RequestContext['rejectedImage']> {
+  const match =
+    /\bimage is (\d+)x(\d+); the limit before resizing is (\d+) pixels\b/i.exec(
+      getErrorMessage(error),
+    );
+  if (!match) return undefined;
+  const [reason, width, height, limit] = match;
+  if (Number(width) * Number(height) <= Number(limit)) return undefined;
+
+  let rejected: RequestContext['rejectedImage'];
+  try {
+    const { default: sharp } = await import('sharp');
+    for (const { content } of messages) {
+      if (!Array.isArray(content)) continue;
+      for (const part of content) {
+        if (part.type !== 'image_url') continue;
+        const url = part.image_url.url;
+        const prefix = /^data:image\/[^;,]+;base64,/i.exec(url);
+        if (!prefix) return undefined;
+        const bytes = Buffer.from(url.slice(prefix[0].length), 'base64');
+        const size = await sharp(bytes).metadata();
+        if (size.width === Number(width) && size.height === Number(height)) {
+          if (rejected) return undefined;
+          rejected = { url, reason };
+        }
+      }
+    }
+  } catch {
+    // Missing sharp or unreadable headers: don't guess which image failed.
+    return undefined;
+  }
+  return rejected;
+}
+
 /**
  * Error thrown when the API returns an error embedded as stream content
  * instead of a proper HTTP error. Some providers (e.g., certain OpenAI-compatible
@@ -2484,26 +2523,29 @@ export class ContentGenerationPipeline {
       if (retry?.singleAttempt) {
         return await this.handleError(error, context, request);
       }
-      // A 400 on a request that actually carries inline media can be the
-      // route rejecting the media shape (inline data-URL image, the
-      // re-encoded JPEG, its size) rather than anything a retry of the
-      // identical history can fix. Retry once with all input modalities
-      // disabled so the converter reuses its existing
-      // unsupportedModalityPlaceholder path — the same in-band degradation
-      // as an explicit modality-off config (QwenLM/qwen-code#10693). If the
-      // degraded retry also fails, media was not the blocker and the error
-      // surfaces as before.
+      // Retry once. Preserve the other media when a pixel-limit error
+      // identifies one image (#20115). Otherwise keep the route-wide
+      // fallback for endpoints that reject media as a class (#10693).
       if (
+        openaiRequest &&
         request.config?.abortSignal?.aborted !== true &&
         getErrorStatus(error) === 400 &&
         wireRequestHasMediaContent(wireRequest)
       ) {
+        const rejectedImage = await findRejectedImage(
+          openaiRequest.messages,
+          error,
+        );
         debugLogger.warn(
-          'Media-bearing request rejected with 400; retrying once with media degraded to placeholders',
+          'Media-bearing request rejected with 400; retrying once with placeholders',
           { model, originalError: getErrorMessage(error) },
         );
         try {
-          return await executeAttempt({ ...context, modalities: {} });
+          return await executeAttempt(
+            rejectedImage
+              ? { ...context, rejectedImage }
+              : { ...context, modalities: {} },
+          );
         } catch (retryError) {
           return await this.handleError(retryError, context, request);
         }
